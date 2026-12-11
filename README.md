@@ -16,6 +16,7 @@ The interesting part is not the application but the testing: the suite found and
 - **Pinned-defect tests:** known defects are asserted as they currently behave, so the suite stays green and fails loudly with a "looks FIXED" message as soon as a defect is fixed.
 - **Containerized stack and CI:** images for backend, gateway and simulator, Compose profiles with healthchecks, and a GitHub Actions workflow that runs 53 of the 59 tests.
 - **Analytics layer (dbt):** a dbt Core project on the same PostgreSQL turns raw readings into tested, typed hourly and daily models, fed with deliberately bad data. See [Analytics (dbt)](#analytics-dbt).
+- **Device health dashboard (React):** a TypeScript React app reads the dbt health mart through new `/analytics` API endpoints. See [Device health dashboard](#device-health-dashboard-react).
 
 ## Table of Contents
 
@@ -28,6 +29,7 @@ The interesting part is not the application but the testing: the suite found and
 - [Dashboard](#dashboard)
 - [Testing](#testing)
 - [Analytics (dbt)](#analytics-dbt)
+- [Device health dashboard (React)](#device-health-dashboard-react)
 - [Continuous Integration](#continuous-integration)
 - [Findings](#findings)
 - [Project Structure](#project-structure)
@@ -71,6 +73,8 @@ flowchart LR
 ## Tech Stack
 
 - **Backend:** Python, FastAPI, SQLAlchemy 2.0, Pydantic v2, PostgreSQL
+- **Analytics:** dbt Core (dbt-postgres, dbt_utils), sqlfluff, mypy
+- **Device health dashboard:** React 19, TypeScript (strict), Vite, Vitest and Testing Library
 - **Gateway and simulator:** Python, `paho-mqtt`, `requests`
 - **Message broker:** Eclipse Mosquitto 2
 - **Testing:** Robot Framework 7 (RequestsLibrary, Browser library with Playwright, Process library), `pytest` for backend unit tests, k6 for load
@@ -170,12 +174,16 @@ Base URL: `http://localhost:8000`
 | `POST` | `/telemetry` | Ingest a reading and run anomaly detection |
 | `GET` | `/telemetry/{device_id}` | Telemetry history for a device (the 50 most recent by default) |
 | `GET` | `/alerts` | List alerts, optionally filtered with `?resolved=true` or `?resolved=false` |
+| `GET` | `/analytics/device-health` | Rows of the dbt model `mart_device_health_daily`. Default: the last 7 days of data; `?days=1..92`, or `?start=&end=` (UTC dates), optional `?device_id=`. `503` if dbt has not built the marts |
+| `GET` | `/analytics/devices` | Rows of the dbt model `dim_devices` |
 
 **Telemetry rules:** `temperature` must be between -50 and 200, `vibration` must not be negative, and at least one measurement is required. A reading for an unregistered device returns `404`. Known validation gaps (battery range, NaN and Infinity, whitespace in identifiers) are documented as findings below.
 
 **Anomaly detection:** on every reading the backend compares temperature and vibration with the configured thresholds. Exceeding a threshold raises a `high_temperature` or `high_vibration` alert, intended to be deduplicated against an already-open alert of the same type. A later normal reading of the same metric resolves the alert. A device's status changes from `offline` to `active` on its first reading.
 
 ## Dashboard
+
+This is the operational dashboard. The analytics view is the separate [device health dashboard](#device-health-dashboard-react).
 
 A static dashboard is served at `http://localhost:8000/dashboard/`. The index page shows the **Devices** and **Active Alerts** tables and refreshes every 3 seconds. Clicking a device opens a detail page with its telemetry history and alerts. All dynamic content is rendered with `textContent`, never `innerHTML`, as the fix for the stored XSS finding. Source: [`services/backend/static/`](services/backend/static/).
 
@@ -313,6 +321,37 @@ make serve        # dbt docs on http://localhost:8080
 - **Expected readings from the data watermark, not `now()`.** A day's expected count runs to the latest reading in the data, so the result is reproducible and a device is not marked incomplete because of data that has not been loaded yet. The 5 s cadence is a var taken from the simulator; the gateway has no send interval of its own.
 - **The generator creates the tables if they are missing** (same DDL as `models.py`), so CI needs only a Postgres container. That duplicates the schema; the source tests catch the most likely drift (keys, nulls).
 
+## Device health dashboard (React)
+
+[`dashboard/`](dashboard/) is a React and TypeScript app that answers one question per device: is it sending everything it should? It reads `mart_device_health_daily` through `GET /analytics/device-health`. It doesn't compute health itself, so the dbt model stays the single definition.
+
+![Device health dashboard with the sample data: dbt-sim-002 is critical because of the 3 hour gap](docs/images/device-health-dashboard.png)
+
+- **KPI row:** devices reporting, fleet completeness (received / expected), devices that need attention, anomalies.
+- **Device table, most urgent first.** A device's status comes from its **worst day** in the range, so one bad day is not averaged away: the gap device shows 93.75 % for the week but is *Critical* because of its 87.50 % day.
+  - **Healthy:** every day at 99 % or more.
+  - **Degraded:** a day between 90 % and 99 %.
+  - **Critical:** a day below 90 %.
+  - **Silent:** no readings that day.
+
+  Status is shown as an icon and a label, never as color alone.
+- **Device detail:** daily completeness and daily anomalies as two separate charts (different scales, so no second y-axis). Each has a hover and keyboard-focus tooltip and a "Show as table" view. The charts are plain SVG, with no chart library.
+- **Filters:** the last 7, 14 or 30 days of data (anchored on the latest day in the mart, not on today), and an option to hide devices that sent nothing in the range. Light and dark mode follow the OS setting.
+
+Run it locally (needs the marts from `make check` in `analytics/` and the backend on port 8000):
+
+```bash
+./scripts/dev.sh start          # or: docker compose --profile app up -d
+cd dashboard
+npm ci
+npm run dev                      # http://localhost:5173, /analytics is proxied to :8000
+npm test                         # Vitest: health logic and component tests
+```
+
+Tests:
+- `npm test` runs Vitest on the health logic (status thresholds, worst-day rollup, KPIs) and on the app with a mocked API (sorting, the silent-device filter, the range request, the 503 message).
+- [`services/backend/tests/test_analytics_api.py`](services/backend/tests/test_analytics_api.py) runs against the real marts built from the generated data. It checks that the gap device shows up, plus the range limits and the 503. It skips itself when no database is reachable.
+
 ## Continuous Integration
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes to `main` and `master` and on every pull request. It builds the images, starts the stack with `docker compose --profile app up -d --build --wait`, installs the robot dependencies and Chromium, and then runs:
@@ -322,7 +361,7 @@ make serve        # dbt docs on http://localhost:8080
 
 Reports are uploaded as an artifact, the Compose logs are printed on failure, and the stack is removed with `down -v`. Not in CI yet: the security group, `alert_concurrency.robot` (red on purpose) and k6.
 
-A second job, `analytics-dbt`, runs against a Postgres service container: `mypy --strict` on the scripts, a check that the dbt thresholds match the backend config, `sqlfluff lint`, the generator, `dbt build`, the late reading, `dbt build` again (incremental), `dbt source freshness`, and uploads the `dbt docs generate` output as the `dbt-docs` artifact. In the first run each `dbt build` took 2.3 s as reported by dbt (2.25 s full, 2.36 s incremental); the whole job took 66 s.
+A second job, `analytics-dbt`, runs against a Postgres service container: `mypy --strict` on the scripts, a check that the dbt thresholds match the backend config, `sqlfluff lint`, the generator, `dbt build`, the late reading, `dbt build` again (incremental), `dbt source freshness`, runs the backend `pytest` suite (including the `/analytics` API tests against the freshly built marts), and uploads the `dbt docs generate` output as the `dbt-docs` artifact. A third job, `dashboard`, type-checks, tests and builds the React app. In the first run each `dbt build` took 2.3 s as reported by dbt (2.25 s full, 2.36 s incremental); the whole job took 66 s.
 
 ## Findings
 
@@ -348,6 +387,7 @@ A summary of what the tests found. Each entry has evidence, root cause and a sug
 ├── docker-compose.yml           # mosquitto, postgres, backend, gateway, simulator (profiles)
 ├── .github/workflows/ci.yml     # GitHub Actions workflow (Robot suites + dbt)
 ├── analytics/                   # dbt project: models/, tests/, scripts/generate_readings.py, Makefile
+├── dashboard/                   # React + TypeScript device health dashboard (Vite, Vitest)
 ├── scripts/dev.sh               # start/stop helper for local development
 ├── mosquitto/config/            # MQTT broker configuration
 ├── docs/
@@ -388,6 +428,7 @@ A summary of what the tests found. Each entry has evidence, root cause and a sug
 - [x] GitHub Actions CI (53 of 59 tests)
 - [x] Architecture, risk analysis and test strategy documents
 - [x] dbt analytics layer: 5 models, 42 dbt tests (39 data tests, 3 unit tests), bad-data generator, CI job
+- [x] React device health dashboard on the dbt mart, with `/analytics` API endpoints
 - [ ] API hardening tests (CORS, Content-Security-Policy, device id format)
 - [ ] Security group in CI after the XSS fix is verified on the container stack
 - [ ] First recorded k6 run and k6 in CI
