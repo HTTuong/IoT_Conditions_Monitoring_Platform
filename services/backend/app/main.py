@@ -3,7 +3,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from app.database import Base, engine
 from app import models
-from app.routers import devices, telemetry, alerts
+from app.routers import devices, telemetry, alerts, analytics
 
 app = FastAPI(title="Industrial Asset Monitoring API")
 
@@ -19,6 +19,7 @@ Base.metadata.create_all(bind=engine)
 app.include_router(devices.router)
 app.include_router(telemetry.router)
 app.include_router(alerts.router)
+app.include_router(analytics.router)
 
 app.mount("/dashboard", StaticFiles(directory="static", html=True), name="dashboard")
 

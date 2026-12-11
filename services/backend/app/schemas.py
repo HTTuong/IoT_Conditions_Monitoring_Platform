@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field, field_validator, model_validator
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Optional, Literal
 
 class DeviceCreate(BaseModel):
@@ -67,3 +68,26 @@ class AlertResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class DeviceHealthDay(BaseModel):
+    """One row of the dbt model mart_device_health_daily."""
+    device_id: str
+    report_date: date
+    expected_readings: int
+    received_readings: int
+    completeness_pct: Optional[Decimal]
+    flagged_readings: int
+    anomaly_count: int
+    longest_gap_minutes: Optional[Decimal]
+
+
+class DeviceSummary(BaseModel):
+    """One row of the dbt model dim_devices."""
+    device_id: str
+    device_name: str
+    device_status: str
+    first_seen_at: Optional[datetime]
+    last_seen_at: Optional[datetime]
+    total_readings: int
+    flagged_readings: int

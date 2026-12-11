@@ -8,4 +8,7 @@ class Settings(BaseSettings):
     temperature_threshold: float = 80.0
     vibration_threshold: float = 8.0
 
+    # Schema where dbt builds the marts (analytics/), read by /analytics endpoints.
+    analytics_schema: str = "analytics_marts"
+
 settings = Settings()
