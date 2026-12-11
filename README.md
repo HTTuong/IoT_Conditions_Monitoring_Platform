@@ -1,6 +1,6 @@
 # Industrial IoT Sensor Pipeline: Reliability Test Automation
 
-[![CI](https://github.com/HTTuong/Industrial_Asset_Monitoring_Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/HTTuong/Industrial_Asset_Monitoring_Platform/actions/workflows/ci.yml)
+[![CI](https://github.com/HTTuong/IoT_Conditions_Monitoring_Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/HTTuong/IoT_Conditions_Monitoring_Platform/actions/workflows/ci.yml)
 
 Test automation for a sensor-to-cloud condition monitoring system: 59 Robot Framework tests covering resilience, data integrity, security and concurrency, running in Docker and GitHub Actions.
 
@@ -299,7 +299,7 @@ The API sets `telemetry.timestamp` itself, so through the real pipeline exact du
 cd analytics
 make install      # virtualenv with the pinned versions in requirements.txt, plus dbt deps
 make db           # starts only the postgres service from ../docker-compose.yml
-make check        # mypy, sqlfluff, generate data, dbt build, late reading, dbt build, freshness
+make check        # mypy, threshold check, sqlfluff, generate data, dbt build, late reading, dbt build, freshness
 make serve        # dbt docs on http://localhost:8080
 ```
 
@@ -309,7 +309,7 @@ make serve        # dbt docs on http://localhost:8080
 
 - **Incremental by telemetry id, not by timestamp.** The hourly fact recomputes every device-hour that received a row with an id above the highest id it has processed. Ids follow insert order, so a reading that arrives late is picked up whatever its timestamp, without a fixed look-back window. The cost: deletions in the source are not handled. That is acceptable here because the app never deletes telemetry. Recomputing whole hours (`delete+insert`) keeps the aggregates exact.
 - **Flag instead of delete.** A bad reading is still evidence that the device was online, so it counts towards received readings and completeness, but it never reaches an average or an anomaly count. Deleting it would hide sensor faults and make completeness look worse than it is.
-- **Thresholds as dbt vars.** `temperature_threshold_c` and `vibration_threshold` in `dbt_project.yml` match `services/backend/app/config.py`. Every model and test reads them from there, and they can be changed for one run with `--vars`. They are still defined in two places (app and dbt), so a change to the app's config must be mirrored. Nothing checks this automatically yet.
+- **Thresholds as dbt vars.** `temperature_threshold_c` and `vibration_threshold` in `dbt_project.yml` match `services/backend/app/config.py`. Every model and test reads them from there, and they can be changed for one run with `--vars`. They are still defined in two places (app and dbt); [`scripts/check_thresholds.py`](analytics/scripts/check_thresholds.py) fails CI when the two differ.
 - **Expected readings from the data watermark, not `now()`.** A day's expected count runs to the latest reading in the data, so the result is reproducible and a device is not marked incomplete because of data that has not been loaded yet. The 5 s cadence is a var taken from the simulator; the gateway has no send interval of its own.
 - **The generator creates the tables if they are missing** (same DDL as `models.py`), so CI needs only a Postgres container. That duplicates the schema; the source tests catch the most likely drift (keys, nulls).
 
@@ -322,7 +322,7 @@ make serve        # dbt docs on http://localhost:8080
 
 Reports are uploaded as an artifact, the Compose logs are printed on failure, and the stack is removed with `down -v`. Not in CI yet: the security group, `alert_concurrency.robot` (red on purpose) and k6.
 
-A second job, `analytics-dbt`, runs against a Postgres service container: `mypy --strict` on the generator, `sqlfluff lint`, the generator, `dbt build`, the late reading, `dbt build` again (incremental), `dbt source freshness`, and uploads the `dbt docs generate` output as the `dbt-docs` artifact. In the first run each `dbt build` took 2.3 s as reported by dbt (2.25 s full, 2.36 s incremental); the whole job took 66 s.
+A second job, `analytics-dbt`, runs against a Postgres service container: `mypy --strict` on the scripts, a check that the dbt thresholds match the backend config, `sqlfluff lint`, the generator, `dbt build`, the late reading, `dbt build` again (incremental), `dbt source freshness`, and uploads the `dbt docs generate` output as the `dbt-docs` artifact. In the first run each `dbt build` took 2.3 s as reported by dbt (2.25 s full, 2.36 s incremental); the whole job took 66 s.
 
 ## Findings
 
