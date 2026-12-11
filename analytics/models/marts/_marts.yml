@@ -1,0 +1,256 @@
+version: 2
+
+models:
+  - name: fct_readings_hourly
+    description: >
+      One row per device per UTC hour. Incremental: each run recomputes the device-hours that
+      received rows with a telemetry id above the highest id already processed, so late
+      readings are picked up whatever their timestamp. Averages and min/max use only in-range
+      values; flagged rows are still counted in reading_count.
+    config:
+      contract:
+        enforced: true
+    constraints:
+      - type: primary_key
+        columns: [device_id, reading_hour]
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [device_id, reading_hour]
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "anomaly_count <= reading_count and flagged_reading_count <= reading_count"
+    columns:
+      - name: device_id
+        data_type: text
+        description: Device id.
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_devices')
+                field: device_id
+      - name: reading_hour
+        data_type: timestamp with time zone
+        description: Start of the hour (UTC).
+        constraints:
+          - type: not_null
+      - name: reading_count
+        data_type: integer
+        description: Distinct readings in the hour, flagged ones included.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+      - name: flagged_reading_count
+        data_type: integer
+        description: Readings with a missing or out-of-range value.
+      - name: avg_temperature_c
+        data_type: double precision
+        description: Average of in-range temperatures.
+        data_tests: &temperature_range
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: "{{ var('temperature_min_c') }}"
+                max_value: "{{ var('temperature_max_c') }}"
+      - name: min_temperature_c
+        data_type: double precision
+        description: Lowest in-range temperature.
+        data_tests: *temperature_range
+      - name: max_temperature_c
+        data_type: double precision
+        description: Highest in-range temperature.
+        data_tests: *temperature_range
+      - name: avg_vibration
+        data_type: double precision
+        description: Average of in-range vibration values.
+        data_tests: &vibration_range
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: "{{ var('vibration_min') }}"
+      - name: min_vibration
+        data_type: double precision
+        description: Lowest in-range vibration.
+        data_tests: *vibration_range
+      - name: max_vibration
+        data_type: double precision
+        description: Highest in-range vibration.
+        data_tests: *vibration_range
+      - name: anomaly_count
+        data_type: integer
+        description: Readings above the temperature or vibration threshold (dbt vars, same as the app).
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: max_reading_id
+        data_type: bigint
+        description: Highest telemetry id in the hour; the incremental watermark.
+        constraints:
+          - type: not_null
+
+  - name: dim_devices
+    description: One row per registered device with first/last reading time and totals.
+    config:
+      contract:
+        enforced: true
+    constraints:
+      - type: primary_key
+        columns: [device_id]
+    columns:
+      - name: device_id
+        data_type: text
+        description: Device id.
+        constraints:
+          - type: not_null
+        data_tests:
+          - unique
+      - name: device_name
+        data_type: text
+        description: Human readable name.
+      - name: device_status
+        data_type: text
+        description: Status as stored by the backend.
+      - name: registered_at
+        data_type: timestamp with time zone
+        description: Registration time (UTC).
+      - name: first_seen_at
+        data_type: timestamp with time zone
+        description: First reading; null if the device never sent one.
+      - name: last_seen_at
+        data_type: timestamp with time zone
+        description: Latest reading; null if the device never sent one.
+      - name: total_readings
+        data_type: integer
+        description: Distinct readings, flagged ones included.
+        constraints:
+          - type: not_null
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: flagged_readings
+        data_type: integer
+        description: Readings with a missing or out-of-range value.
+        constraints:
+          - type: not_null
+
+  - name: mart_device_health_daily
+    description: >
+      Device health per UTC day for a dashboard: readings received vs expected at the
+      simulator's 5 s cadence, longest gap between consecutive readings, anomalies.
+      Covers every day from the device's first reading to the latest reading in the data,
+      including days with no readings.
+    config:
+      contract:
+        enforced: true
+    constraints:
+      - type: primary_key
+        columns: [device_id, report_date]
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [device_id, report_date]
+    columns:
+      - name: device_id
+        data_type: text
+        description: Device id.
+        constraints:
+          - type: not_null
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_devices')
+                field: device_id
+      - name: report_date
+        data_type: date
+        description: UTC day.
+        constraints:
+          - type: not_null
+      - name: expected_readings
+        data_type: integer
+        description: >
+          5-second slots between max(midnight, first reading) and min(next midnight,
+          latest reading in the data + 5 s). 17280 for a full day.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 17280
+      - name: received_readings
+        data_type: integer
+        description: Distinct readings received that day, flagged ones included.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: completeness_pct
+        data_type: numeric(7, 2)
+        description: >
+          100 * received / expected. Can exceed 100 when a device sends faster than the
+          expected cadence (for example test bursts).
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: flagged_readings
+        data_type: integer
+        description: Readings with a missing or out-of-range value.
+      - name: anomaly_count
+        data_type: integer
+        description: Readings above the temperature or vibration threshold.
+      - name: longest_gap_minutes
+        data_type: numeric(10, 2)
+        description: >
+          Longest time between two consecutive readings of the device, counted on the day of
+          the later reading. Null when the device sent nothing that day.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+
+unit_tests:
+  - name: fct_readings_hourly_reprocesses_late_reading
+    description: >
+      A reading inserted after the last run (higher id) with an old timestamp reopens its hour,
+      which is recomputed in full; untouched hours are not reprocessed.
+    model: fct_readings_hourly
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      # SQL format, so the test also runs before the table exists (first build in CI).
+      - input: this
+        format: sql
+        rows: |
+          select 'd1'::text as device_id, '2026-01-01 09:00:00+00'::timestamptz as reading_hour, 1::bigint as max_reading_id
+          union all
+          select 'd1'::text, '2026-01-01 10:00:00+00'::timestamptz, 3::bigint
+      - input: ref('stg_sensor_readings')
+        rows:
+          - {reading_id: 1, device_id: d1, reading_hour: "2026-01-01 09:00:00+00", temperature_c_clean: 60.0, vibration_clean: 2.0, is_flagged: false, is_anomaly: false}
+          - {reading_id: 2, device_id: d1, reading_hour: "2026-01-01 10:00:00+00", temperature_c_clean: 60.0, vibration_clean: 2.0, is_flagged: false, is_anomaly: false}
+          - {reading_id: 3, device_id: d1, reading_hour: "2026-01-01 10:00:00+00", temperature_c_clean: 70.0, vibration_clean: 2.0, is_flagged: false, is_anomaly: false}
+          - {reading_id: 4, device_id: d1, reading_hour: "2026-01-01 11:00:00+00", temperature_c_clean: 65.0, vibration_clean: 2.0, is_flagged: false, is_anomaly: false}
+          - {reading_id: 5, device_id: d1, reading_hour: "2026-01-01 10:00:00+00", temperature_c_clean: 85.5, vibration_clean: 3.2, is_flagged: false, is_anomaly: true}
+    expect:
+      rows:
+        - {device_id: d1, reading_hour: "2026-01-01 10:00:00+00", reading_count: 3, max_temperature_c: 85.5, anomaly_count: 1, max_reading_id: 5}
+        - {device_id: d1, reading_hour: "2026-01-01 11:00:00+00", reading_count: 1, max_temperature_c: 65.0, anomaly_count: 0, max_reading_id: 4}
+
+  - name: mart_device_health_daily_measures_gap
+    description: A three hour silence shows up as the longest gap and as missing readings.
+    model: mart_device_health_daily
+    given:
+      - input: ref('dim_devices')
+        rows:
+          - {device_id: d1, first_seen_at: "2026-01-01 00:00:00+00"}
+      - input: ref('stg_sensor_readings')
+        rows:
+          - {reading_id: 1, device_id: d1, reading_at: "2026-01-01 00:00:00+00", reading_date: "2026-01-01", is_flagged: false, is_anomaly: false}
+          - {reading_id: 2, device_id: d1, reading_at: "2026-01-01 00:00:05+00", reading_date: "2026-01-01", is_flagged: false, is_anomaly: false}
+          - {reading_id: 3, device_id: d1, reading_at: "2026-01-01 03:00:05+00", reading_date: "2026-01-01", is_flagged: false, is_anomaly: true}
+    expect:
+      rows:
+        - {device_id: d1, report_date: "2026-01-01", expected_readings: 2162, received_readings: 3, anomaly_count: 1, longest_gap_minutes: 180.00}
