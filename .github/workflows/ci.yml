@@ -54,7 +54,7 @@ jobs:
             --variable SERVICE_MODE:docker \
             tests/resilience
 
-        - name: Upload Robot reports
+      - name: Upload Robot reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
