@@ -103,8 +103,11 @@ jobs:
           pip install -r requirements.txt
           dbt deps
 
-      - name: Type-check the data generator
-        run: mypy --strict scripts/generate_readings.py
+      - name: Type-check the scripts
+        run: mypy --strict scripts/
+
+      - name: Check dbt thresholds match the backend config
+        run: python scripts/check_thresholds.py
 
       - name: Lint SQL
         run: sqlfluff lint models tests
