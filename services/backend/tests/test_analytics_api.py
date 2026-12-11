@@ -47,6 +47,17 @@ def test_default_range_is_the_last_seven_days_of_data(client):
     assert days[-1] - days[0] <= timedelta(days=6)
 
 
+def test_days_parameter_sets_the_range_length(client):
+    rows = client.get("/analytics/device-health", params={"days": 1}).json()
+
+    assert len({r["report_date"] for r in rows}) == 1
+
+
+def test_days_outside_limits_is_rejected(client):
+    assert client.get("/analytics/device-health", params={"days": 0}).status_code == 422
+    assert client.get("/analytics/device-health", params={"days": 93}).status_code == 422
+
+
 def test_gap_device_shows_lower_completeness_and_long_gap(client):
     rows = client.get("/analytics/device-health", params={"device_id": "dbt-sim-002"}).json()
 

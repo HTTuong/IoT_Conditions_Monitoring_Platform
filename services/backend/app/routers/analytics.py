@@ -38,8 +38,9 @@ def _query(db: Session, sql: str, params: dict) -> list[dict]:
 
 @router.get("/device-health", response_model=list[schemas.DeviceHealthDay])
 def device_health(
-    start: date | None = Query(None, description="First day (UTC). Default: 6 days before `end`."),
+    start: date | None = Query(None, description="First day (UTC). Default: `days` days up to `end`."),
     end: date | None = Query(None, description="Last day (UTC). Default: latest day in the data."),
+    days: int = Query(7, ge=1, le=MAX_RANGE_DAYS, description="Range length when `start` is omitted."),
     device_id: str | None = Query(None, max_length=50),
     db: Session = Depends(get_db),
 ):
@@ -48,7 +49,7 @@ def device_health(
         rows = _query(db, f"select max(report_date) as latest from {table}", {})
         end = rows[0]["latest"] if rows and rows[0]["latest"] else date.today()
     if start is None:
-        start = end - timedelta(days=6)
+        start = end - timedelta(days=days - 1)
     if start > end:
         raise HTTPException(status_code=422, detail="start must not be after end")
     if (end - start).days >= MAX_RANGE_DAYS:
