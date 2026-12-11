@@ -1,0 +1,30 @@
+[sqlfluff]
+dialect = postgres
+templater = jinja
+max_line_length = 110
+# RF06: the raw column "timestamp" is a keyword and stays quoted.
+# ST06: columns are ordered by meaning (keys, measures, flags), not by expression type.
+exclude_rules = RF06, ST06
+
+[sqlfluff:templater:jinja]
+apply_dbt_builtins = True
+
+[sqlfluff:templater:jinja:context]
+temperature_threshold_c = 80.0
+vibration_threshold = 8.0
+temperature_min_c = -50.0
+temperature_max_c = 200.0
+vibration_min = 0.0
+battery_min_pct = 0.0
+battery_max_pct = 100.0
+expected_interval_seconds = 5
+
+[sqlfluff:indentation]
+tab_space_size = 4
+template_blocks_indent = False
+
+[sqlfluff:rules:capitalisation.keywords]
+capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.functions]
+extended_capitalisation_policy = lower

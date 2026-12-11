@@ -1,0 +1,33 @@
+name: iot_analytics
+version: "1.0.0"
+config-version: 2
+profile: iot_analytics
+
+model-paths: ["models"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # Anomaly thresholds: the same values as services/backend/app/config.py.
+  # A reading is an anomaly when the value is strictly greater than the threshold.
+  temperature_threshold_c: 80.0
+  vibration_threshold: 8.0
+  # Physical range: the bounds the API enforces in services/backend/app/schemas.py,
+  # plus 0-100 % for battery. Values outside are flagged, not deleted.
+  temperature_min_c: -50.0
+  temperature_max_c: 200.0
+  vibration_min: 0.0
+  battery_min_pct: 0.0
+  battery_max_pct: 100.0
+  # The simulator publishes one reading every 5 seconds per device.
+  expected_interval_seconds: 5
+
+models:
+  iot_analytics:
+    staging:
+      +schema: staging
+      +materialized: view
+    marts:
+      +schema: marts
+      +materialized: table

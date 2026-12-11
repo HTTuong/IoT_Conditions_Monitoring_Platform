@@ -1,0 +1,117 @@
+version: 2
+
+models:
+  - name: stg_devices
+    description: Registered devices, renamed and with the registration time as timestamptz (UTC).
+    columns:
+      - name: device_id
+        description: Business key of the device.
+        data_tests:
+          - not_null
+          - unique
+      - name: device_name
+        description: Human readable name.
+      - name: device_status
+        description: Status as stored by the backend (offline / active).
+      - name: registered_at
+        description: Registration time in UTC.
+
+  - name: stg_sensor_readings
+    description: >
+      One row per distinct reading. Exact duplicates (same device, timestamp and values) are
+      collapsed to the row inserted first. Rows with missing or physically impossible values are
+      kept and flagged; the *_clean columns hold only values inside the physical range.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - device_id
+              - reading_at
+              - temperature_c
+              - vibration
+              - battery_pct
+              - connectivity
+    columns:
+      - name: reading_id
+        description: telemetry.id of the first copy of the reading. Grows with insert order.
+        data_tests:
+          - not_null
+          - unique
+      - name: device_id
+        description: Device that sent the reading.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_devices')
+                field: device_id
+      - name: reading_at
+        description: Reading time as timestamptz (the raw column is naive UTC).
+        data_tests:
+          - not_null
+      - name: reading_date
+        description: UTC calendar date of reading_at.
+      - name: reading_hour
+        description: reading_at truncated to the hour in UTC.
+      - name: temperature_c
+        description: Raw temperature in °C, unchanged (may be null or out of range).
+      - name: vibration
+        description: Raw vibration, unchanged.
+      - name: battery_pct
+        description: Raw battery level in percent, unchanged.
+      - name: connectivity
+        description: good, weak or poor.
+      - name: temperature_c_clean
+        description: Temperature when inside the physical range, else null. Used for aggregates.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: "{{ var('temperature_min_c') }}"
+                max_value: "{{ var('temperature_max_c') }}"
+      - name: vibration_clean
+        description: Vibration when not negative, else null. Used for aggregates.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: "{{ var('vibration_min') }}"
+      - name: has_missing_value
+        description: Temperature or vibration is null.
+      - name: is_temperature_out_of_range
+        description: Temperature outside the physical range.
+      - name: is_vibration_out_of_range
+        description: Vibration below the physical minimum.
+      - name: is_battery_out_of_range
+        description: Battery outside 0-100 %.
+      - name: is_out_of_range
+        description: Any value outside its physical range.
+      - name: is_temperature_anomaly
+        description: In-range temperature strictly above the anomaly threshold (same rule as the app).
+      - name: is_vibration_anomaly
+        description: In-range vibration strictly above the anomaly threshold (same rule as the app).
+      - name: is_anomaly
+        description: Temperature or vibration anomaly.
+      - name: is_flagged
+        description: Missing or out-of-range value. Flagged rows are counted but excluded from averages.
+
+unit_tests:
+  - name: stg_sensor_readings_handles_bad_rows
+    description: Exact duplicates collapse to one row; nulls and impossible values are flagged, not dropped.
+    model: stg_sensor_readings
+    given:
+      - input: source('iot_app', 'telemetry')
+        rows:
+          - {id: 1, device_id: d1, timestamp: "2026-01-01 10:00:00", temperature: 70.0, vibration: 5.0, battery: 50.0, connectivity: good}
+          - {id: 2, device_id: d1, timestamp: "2026-01-01 10:00:00", temperature: 70.0, vibration: 5.0, battery: 50.0, connectivity: good}
+          - {id: 3, device_id: d1, timestamp: "2026-01-01 10:00:05", temperature: null, vibration: 5.0, battery: 50.0, connectivity: good}
+          - {id: 4, device_id: d1, timestamp: "2026-01-01 10:00:10", temperature: 250.0, vibration: 5.0, battery: 50.0, connectivity: good}
+          - {id: 5, device_id: d1, timestamp: "2026-01-01 10:00:15", temperature: 85.0, vibration: -1.0, battery: 130.0, connectivity: good}
+          - {id: 6, device_id: d1, timestamp: "2026-01-01 10:00:20", temperature: 80.0, vibration: 8.0, battery: 50.0, connectivity: good}
+          - {id: 7, device_id: d1, timestamp: "2026-01-01 10:00:25", temperature: 80.1, vibration: 8.1, battery: 50.0, connectivity: good}
+    expect:
+      rows:
+        - {reading_id: 1, temperature_c_clean: 70.0, vibration_clean: 5.0, has_missing_value: false, is_out_of_range: false, is_anomaly: false, is_flagged: false}
+        - {reading_id: 3, temperature_c_clean: null, vibration_clean: 5.0, has_missing_value: true, is_out_of_range: false, is_anomaly: false, is_flagged: true}
+        - {reading_id: 4, temperature_c_clean: null, vibration_clean: 5.0, has_missing_value: false, is_out_of_range: true, is_anomaly: false, is_flagged: true}
+        - {reading_id: 5, temperature_c_clean: 85.0, vibration_clean: null, has_missing_value: false, is_out_of_range: true, is_anomaly: true, is_flagged: true}
+        - {reading_id: 6, temperature_c_clean: 80.0, vibration_clean: 8.0, has_missing_value: false, is_out_of_range: false, is_anomaly: false, is_flagged: false}
+        - {reading_id: 7, temperature_c_clean: 80.1, vibration_clean: 8.1, has_missing_value: false, is_out_of_range: false, is_anomaly: true, is_flagged: false}

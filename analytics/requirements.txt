@@ -1,0 +1,5 @@
+dbt-core==1.11.17
+dbt-postgres==1.11.0
+sqlfluff==4.6.0
+mypy==1.19.1
+psycopg[binary]==3.3.10
