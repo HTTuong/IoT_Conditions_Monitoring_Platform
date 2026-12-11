@@ -127,6 +127,12 @@ jobs:
       - name: dbt source freshness
         run: dbt source freshness
 
+      - name: Backend tests, including /analytics against the built marts
+        working-directory: services/backend
+        run: |
+          pip install -r requirements-dev.txt
+          pytest -q
+
       - name: Generate dbt docs
         if: ${{ !cancelled() }}
         run: dbt docs generate
@@ -142,3 +148,30 @@ jobs:
             analytics/target/catalog.json
             analytics/target/run_results.json
             analytics/target/sources.json
+
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Unit and component tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
