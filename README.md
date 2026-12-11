@@ -15,6 +15,7 @@ The interesting part is not the application but the testing: the suite found and
 - **Risk-based approach:** every test follows Risk → Expected behavior → Automation, and every finding is tracked in [`docs/risk-analysis.md`](docs/risk-analysis.md).
 - **Pinned-defect tests:** known defects are asserted as they currently behave, so the suite stays green and fails loudly with a "looks FIXED" message as soon as a defect is fixed.
 - **Containerized stack and CI:** images for backend, gateway and simulator, Compose profiles with healthchecks, and a GitHub Actions workflow that runs 53 of the 59 tests.
+- **Analytics layer (dbt):** a dbt Core project on the same PostgreSQL turns raw readings into tested, typed hourly and daily models, fed with deliberately bad data. See [Analytics (dbt)](#analytics-dbt).
 
 ## Table of Contents
 
@@ -26,6 +27,7 @@ The interesting part is not the application but the testing: the suite found and
 - [Backend API](#backend-api)
 - [Dashboard](#dashboard)
 - [Testing](#testing)
+- [Analytics (dbt)](#analytics-dbt)
 - [Continuous Integration](#continuous-integration)
 - [Findings](#findings)
 - [Project Structure](#project-structure)
@@ -246,6 +248,71 @@ k6 run k6/load_mix.js
 
 Options are passed as environment variables, for example `k6 run -e RATE=50 -e DURATION=5m -e VIEWERS=20 k6/load_mix.js`. Supported variables: `BASE_URL` (default `http://localhost:8000`), `DEVICES` (default 100), and for the mixed load `RATE` (default 20 per second), `DURATION` (default `2m`) and `VIEWERS` (default 10). The thresholds make k6 exit with code 99 when they are broken. A load baseline has not been recorded yet.
 
+## Analytics (dbt)
+
+[`analytics/`](analytics/) is a dbt Core project (dbt-postgres) that reads the app's own `devices` and `telemetry` tables and builds data models a dashboard can read. It writes only to its own schemas (`analytics_staging`, `analytics_marts`) and does not change the app.
+
+### Layers
+
+| Layer | Model | What it does |
+|---|---|---|
+| Sources | `iot_app.devices`, `iot_app.telemetry` | The raw tables, with column descriptions, key tests and a freshness check on `telemetry.timestamp`. |
+| Staging (views) | `stg_devices` | Renames columns and converts the registration time to UTC `timestamptz`. |
+| | `stg_sensor_readings` | Casts types and converts the naive timestamps to UTC. Collapses exact duplicates (same device, timestamp and values) to the first inserted row. Flags rows with missing or physically impossible values instead of deleting them; `*_clean` columns hold only in-range values. Adds anomaly flags. |
+| Marts (tables, contracts enforced) | `fct_readings_hourly` | One row per device per hour: reading count, flagged count, avg/min/max temperature and vibration, anomaly count. Incremental. |
+| | `dim_devices` | One row per device: first and last reading, total and flagged readings. |
+| | `mart_device_health_daily` | One row per device per UTC day: readings received vs expected, completeness %, longest gap in minutes, anomalies. Includes days with no readings. This is the model a dashboard would read. |
+
+Lineage:
+
+```
+source telemetry ──► stg_sensor_readings ──┬──► fct_readings_hourly
+                                           ├──► dim_devices ◄── stg_devices ◄── source devices
+                                           └──► mart_device_health_daily ◄── dim_devices
+```
+
+The interactive lineage graph is in the `dbt-docs` artifact of each CI run (open `index.html`), or locally with `make serve`.
+
+### Bad data and the test that catches it
+
+[`analytics/scripts/generate_readings.py`](analytics/scripts/generate_readings.py) (type-checked with `mypy --strict`) inserts 2 days of readings at the simulator's 5-second cadence for four `dbt-sim-*` devices, straight into the database. That bypasses the API, so it can create data the API would reject. The values are seeded, so every run produces the same rows. In the last CI run it inserted 136,114 rows, then one late row.
+
+| Case | Injected | How the models handle it | Test that fails if they don't |
+|---|---|---|---|
+| Exact duplicates | 35 duplicate rows | Collapsed to one row in staging | `unique_combination_of_columns` on `stg_sensor_readings`; `assert_hourly_counts_reconcile_with_staging`; unit test `stg_sensor_readings_handles_bad_rows` |
+| Null values | 97 rows with a null temperature and/or vibration | Kept, `has_missing_value` flag, ignored by averages | unit test `stg_sensor_readings_handles_bad_rows` |
+| Out-of-range values | 109 rows (temperature 250 / -80, vibration -1, battery 130) | Kept and flagged; excluded from avg/min/max and from anomaly counts | `accepted_range` tests on the `*_clean` columns and on every hourly avg/min/max; unit test |
+| Threshold boundary | temperature 80.0 and 80.1 | 80.0 is not an anomaly, 80.1 is (`>` as in the app) | `assert_anomaly_counts_match_thresholds`; unit test |
+| Gap | 3 hours of missing readings (2,160 readings) | `mart_device_health_daily` shows 87.50 % completeness and a 180.08 minute longest gap that day | unit test `mart_device_health_daily_measures_gap` |
+| Late-arriving reading | 1 reading inserted after the first `dbt build`, with a timestamp in an hour that was already built | The incremental run reopens that hour and recomputes it (CI log: `INSERT 0 1`) | `assert_hourly_counts_reconcile_with_staging` and `assert_anomaly_counts_match_thresholds` both fail if the hour is not recomputed (checked locally by running `dbt test` before the second build); unit test `fct_readings_hourly_reprocesses_late_reading` |
+| Future timestamps | none injected | | `assert_no_future_readings` |
+
+The API sets `telemetry.timestamp` itself, so through the real pipeline exact duplicates and old timestamps cannot happen. Gateway redelivery ([R-GW-05](docs/risk-analysis.md)) creates near-duplicates with different timestamps, which this deduplication does not remove. A real late arrival (gateway backlog flushed after an outage) shows up as a gap followed by a burst. The generator's direct inserts model a backfill or a broken importer.
+
+### Tests
+
+`dbt build` runs 47 nodes: 5 models, 3 unit tests and 39 data tests. The data tests are 36 generic tests (not_null, unique, relationships, `dbt_utils.unique_combination_of_columns`, `accepted_range`, `expression_is_true`) and 3 singular tests in [`analytics/tests/`](analytics/tests/). `dbt source freshness` checks the telemetry table separately. The three marts have enforced contracts (declared data types, not-null and primary-key constraints), so a change to a column type fails the build.
+
+### Run locally
+
+```bash
+cd analytics
+make install      # virtualenv with the pinned versions in requirements.txt, plus dbt deps
+make db           # starts only the postgres service from ../docker-compose.yml
+make check        # mypy, sqlfluff, generate data, dbt build, late reading, dbt build, freshness
+make serve        # dbt docs on http://localhost:8080
+```
+
+`make data` replaces the `dbt-sim-*` rows, so build with `make build-full` afterwards. The incremental model is built for append-only data. Real app data in the same database is modelled too; the generator never touches it.
+
+### Decisions
+
+- **Incremental by telemetry id, not by timestamp.** The hourly fact recomputes every device-hour that received a row with an id above the highest id it has processed. Ids follow insert order, so a reading that arrives late is picked up whatever its timestamp, without a fixed look-back window. The cost: deletions in the source are not handled. That is acceptable here because the app never deletes telemetry. Recomputing whole hours (`delete+insert`) keeps the aggregates exact.
+- **Flag instead of delete.** A bad reading is still evidence that the device was online, so it counts towards received readings and completeness, but it never reaches an average or an anomaly count. Deleting it would hide sensor faults and make completeness look worse than it is.
+- **Thresholds as dbt vars.** `temperature_threshold_c` and `vibration_threshold` in `dbt_project.yml` match `services/backend/app/config.py`. Every model and test reads them from there, and they can be changed for one run with `--vars`. They are still defined in two places (app and dbt), so a change to the app's config must be mirrored. Nothing checks this automatically yet.
+- **Expected readings from the data watermark, not `now()`.** A day's expected count runs to the latest reading in the data, so the result is reproducible and a device is not marked incomplete because of data that has not been loaded yet. The 5 s cadence is a var taken from the simulator; the gateway has no send interval of its own.
+- **The generator creates the tables if they are missing** (same DDL as `models.py`), so CI needs only a Postgres container. That duplicates the schema; the source tests catch the most likely drift (keys, nulls).
+
 ## Continuous Integration
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes to `main` and `master` and on every pull request. It builds the images, starts the stack with `docker compose --profile app up -d --build --wait`, installs the robot dependencies and Chromium, and then runs:
@@ -254,6 +321,8 @@ Options are passed as environment variables, for example `k6 run -e RATE=50 -e D
 2. the resilience group in container mode (7 tests), even if the previous step failed.
 
 Reports are uploaded as an artifact, the Compose logs are printed on failure, and the stack is removed with `down -v`. Not in CI yet: the security group, `alert_concurrency.robot` (red on purpose) and k6.
+
+A second job, `analytics-dbt`, runs against a Postgres service container: `mypy --strict` on the generator, `sqlfluff lint`, the generator, `dbt build`, the late reading, `dbt build` again (incremental), `dbt source freshness`, and uploads the `dbt docs generate` output as the `dbt-docs` artifact. In the first run each `dbt build` took 2.3 s as reported by dbt (2.25 s full, 2.36 s incremental); the whole job took 66 s.
 
 ## Findings
 
@@ -277,7 +346,8 @@ A summary of what the tests found. Each entry has evidence, root cause and a sug
 ```
 .
 ├── docker-compose.yml           # mosquitto, postgres, backend, gateway, simulator (profiles)
-├── .github/workflows/ci.yml     # GitHub Actions workflow
+├── .github/workflows/ci.yml     # GitHub Actions workflow (Robot suites + dbt)
+├── analytics/                   # dbt project: models/, tests/, scripts/generate_readings.py, Makefile
 ├── scripts/dev.sh               # start/stop helper for local development
 ├── mosquitto/config/            # MQTT broker configuration
 ├── docs/
@@ -317,6 +387,7 @@ A summary of what the tests found. Each entry has evidence, root cause and a sug
 - [x] Docker images and Compose profiles with healthchecks
 - [x] GitHub Actions CI (53 of 59 tests)
 - [x] Architecture, risk analysis and test strategy documents
+- [x] dbt analytics layer: 5 models, 42 dbt tests (39 data tests, 3 unit tests), bad-data generator, CI job
 - [ ] API hardening tests (CORS, Content-Security-Policy, device id format)
 - [ ] Security group in CI after the XSS fix is verified on the container stack
 - [ ] First recorded k6 run and k6 in CI
